@@ -70,6 +70,7 @@ jobs:
         run: |
           set -euo pipefail
           OLD_IMG="$WORK/pkg/root.img"
+          OLD_BYTES=$(stat -c %s "$OLD_IMG")
           mkdir -p "$WORK/oldmnt" "$WORK/hw/usr" "$WORK/hw/boot" "$WORK/hw/etc"
           sudo mount -o loop,ro "$OLD_IMG" "$WORK/oldmnt" || sudo mount -o loop,ro,subvol=@ "$OLD_IMG" "$WORK/oldmnt"
           sudo cp -a "$WORK/oldmnt/usr/lib/modules" "$WORK/hw/usr/" 2>/dev/null || true
@@ -166,8 +167,9 @@ jobs:
 
           FS_TYPE=$(blkid -o value -s TYPE "$OLD_IMG" || echo "btrfs")
           FS_LABEL=$(blkid -o value -s LABEL "$OLD_IMG" || echo "omarchy-root")
+          TARGET_BYTES=$(( OLD_BYTES > 10737418240 ? OLD_BYTES : 10737418240 ))
           rm -f "$OLD_IMG"
-          truncate -s 10G "$OLD_IMG"
+          truncate -s "$TARGET_BYTES" "$OLD_IMG"
           if [ "$FS_TYPE" = "ext4" ]; then
             mkfs.ext4 -F -L "$FS_LABEL" "$OLD_IMG"
             sudo mount -o loop "$OLD_IMG" "$WORK/oldmnt"
@@ -185,30 +187,38 @@ jobs:
         run: |
           set -euo pipefail
           ZIP_NAME=$(basename "$(ls "$WORK/base/"*.zip.part0* | head -n1 | sed 's/\.part0*$//')")
-          (cd "$WORK/pkg" && zip -0 -r "$WORK/$ZIP_NAME" .)
+          (cd "$WORK/pkg" && zip -1 -r "$WORK/$ZIP_NAME" .)
           NEW_SIZE=$(stat -c %s "$WORK/$ZIP_NAME")
           NEW_SHA=$(sha256sum "$WORK/$ZIP_NAME" | awk '{print $1}')
+          ROOT_SIZE=$(stat -c %s "$WORK/pkg/root.img")
 
           cp "$WORK/base/installer_data.json" "$WORK/out/installer_data.json"
-          python3 - "$WORK/out/installer_data.json" "$NEW_SIZE" "$NEW_SHA" <<'PY'
+          python3 - "$WORK/out/installer_data.json" "$NEW_SIZE" "$NEW_SHA" "$ROOT_SIZE" <<'PY'
           import json, sys
-          p, sz, sha = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+          p, sz, sha, rsz = sys.argv[1], int(sys.argv[2]), sys.argv[3], int(sys.argv[4])
+          def parse_b(v):
+              s = str(v)
+              has_b = s.endswith("B")
+              n = int(s[:-1] if has_b else s)
+              return n, has_b, isinstance(v, str)
+          def fmt_b(n, has_b, is_str):
+              if has_b:
+                  return f"{n}B"
+              return str(n) if is_str else n
+
           d = json.load(open(p))
           for os_entry in d.get("os_list", []):
               os_entry["name"] = "Fedora 43 GNOME (J716s Developer)"
               os_entry["default_os_name"] = "Fedora GNOME"
               for part in os_entry.get("partitions", []):
-                  if "size" in part:
-                      is_str = isinstance(part["size"], str)
-                      val = max(int(part["size"]), sz)
-                      part["size"] = str(val) if is_str else val
-                  if "sha256" in part:
-                      part["sha256"] = sha
+                  if part.get("image") == "root.img" and "size" in part:
+                      n, has_b, is_str = parse_b(part["size"])
+                      part["size"] = fmt_b(max(n, rsz), has_b, is_str)
               if "sha256" in os_entry:
                   os_entry["sha256"] = sha
               if "size" in os_entry:
-                  is_str = isinstance(os_entry["size"], str)
-                  os_entry["size"] = str(sz) if is_str else sz
+                  n, has_b, is_str = parse_b(os_entry["size"])
+                  os_entry["size"] = fmt_b(sz, has_b, is_str)
           json.dump(d, open(p, "w"), indent=2)
           PY
 
