@@ -74,7 +74,8 @@ jobs:
 
           KDIR=$(ls -d build/linux-*-out | head -n1)
           if [ -n "$KDIR" ]; then
-            make -C "$KDIR" INSTALL_MOD_PATH="$WORK/hw/usr" modules_install
+            make -C "$KDIR" ARCH=arm64 LLVM=1 -j"$(nproc)" modules
+            make -C "$KDIR" ARCH=arm64 LLVM=1 INSTALL_MOD_PATH="$WORK/hw/usr" modules_install
           fi
 
           if [ -d firmware ]; then
