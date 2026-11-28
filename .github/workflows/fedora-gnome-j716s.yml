@@ -3,14 +3,6 @@ name: J716s Fedora GNOME image (developer)
 on:
   workflow_dispatch:
     inputs:
-      bundle-url:
-        description: Build-inputs bundle from betizzel/omarchy-m5
-        type: string
-        default: https://github.com
-      bundle-sha256:
-        description: SHA-256 of the bundle
-        type: string
-        default: 61a872af9194b42bf8e66bae37fe69d30e85d090e09ebf4cbaba51a265af2cdb
       fedora-version:
         description: Fedora release version (aarch64)
         type: string
@@ -31,10 +23,8 @@ jobs:
   build-fedora-gnome-image:
     name: Build J716s Fedora GNOME developer image
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 180
+    timeout-minutes: 240
     env:
-      INPUT_URL: ${{ inputs.bundle-url }}
-      INPUT_SHA256: ${{ inputs.bundle-sha256 }}
       FEDORA_VER: ${{ inputs.fedora-version }}
       DEF_USER: ${{ inputs.username }}
       DEF_PASS: ${{ inputs.password }}
@@ -42,33 +32,46 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           persist-credentials: false
-          path: omarchy-m5
 
-      - name: Install ARM64 image tools
+      - name: Install ARM64 build & image tools
         run: |
           set -euo pipefail
           sudo apt-get update -qq
-          sudo apt-get install --yes -qq libarchive-tools jq zstd btrfs-progs e2fsprogs dosfstools podman zip
+          sudo apt-get install --yes -qq \
+            build-essential bc bison flex libssl-dev libelf-dev \
+            clang lld llvm python3 python3-pip device-tree-compiler \
+            libarchive-tools jq zstd btrfs-progs e2fsprogs dosfstools podman zip curl git
           sudo modprobe loop vfat btrfs ext4
 
-      - name: Fetch M5 Pro hardware bundle
+      - name: Build M5 Pro J716s kernel, DTBs, and m1n1 from repo
         run: |
           set -euo pipefail
           WORK=$RUNNER_TEMP/fedora-j716s
           echo "WORK=$WORK" >> "$GITHUB_ENV"
-          mkdir -p "$WORK/input" "$WORK/hw" "$WORK/out"
-          curl --fail --silent --show-error --location --proto '=https' -- "$INPUT_URL" > "$WORK/inputs.tar.zst"
-          printf '%s  %s\n' "$INPUT_SHA256" "$WORK/inputs.tar.zst" | sha256sum --check -
-          zstd --decompress --stdout "$WORK/inputs.tar.zst" | tar -xf - -C "$WORK/input"
-          for pkg in "$WORK"/input/candidate-set/*.pkg.tar.zst; do
-            base=$(basename "$pkg")
-            case "$base" in
-              linux-*|firmware-*|alsa-ucm-*|speakerguard-*|mesa-*|m1n1-*|asahi-*)
-                echo "Extracting hardware package: $base"
-                zstd -dc "$pkg" | tar -xf - -C "$WORK/hw" --exclude='.BUILDINFO' --exclude='.MTREE' --exclude='.PKGINFO' || true
-                ;;
-            esac
-          done
+          mkdir -p "$WORK/hw/boot" "$WORK/hw/usr" "$WORK/out"
+
+          bash scripts/fetch-sources.sh
+          KERNEL_FLAVOR=aurora-installer bash scripts/build-kernel-aurora.sh
+          bash scripts/prepare-m1n1-installer.sh
+          M1N1=build/m1n1-installer CHAINLOADING=1 bash scripts/build-m1n1.sh
+
+          # Stage compiled kernel, DTBs, modules, and m1n1 binaries
+          cp -v build/linux-*-out/arch/arm64/boot/Image* "$WORK/hw/boot/" 2>/dev/null || true
+          mkdir -p "$WORK/hw/boot/dtbs"
+          cp -v build/linux-*-out/arch/arm64/boot/dts/apple/*.dtb "$WORK/hw/boot/dtbs/" 2>/dev/null || true
+          cp -v build/m1n1-installer/build/m1n1.bin "$WORK/out/m1n1.bin" 2>/dev/null || true
+
+          # Install kernel modules into staging tree
+          KDIR=$(ls -d build/linux-*-out | head -n1)
+          if [ -n "$KDIR" ]; then
+            make -C "$KDIR" INSTALL_MOD_PATH="$WORK/hw/usr" modules_install
+          fi
+
+          # Copy repo firmware/blobs if present
+          if [ -d firmware ]; then
+            mkdir -p "$WORK/hw/usr/lib/firmware"
+            cp -a firmware/. "$WORK/hw/usr/lib/firmware/"
+          fi
 
       - name: Build Fedora GNOME aarch64 rootfs with M5 Pro drivers
         run: |
@@ -110,9 +113,8 @@ jobs:
 
           sudo chroot "$ROOTFS" dnf clean all
 
-          # Overlay M5 Pro kernel, modules, DTBs, firmware, UCM audio, and custom Mesa
+          # Overlay compiled M5 Pro kernel, modules, DTBs, and firmware
           sudo cp -a "$WORK/hw/usr/." "$ROOTFS/usr/" 2>/dev/null || true
-          sudo cp -a "$WORK/hw/etc/." "$ROOTFS/etc/" 2>/dev/null || true
           sudo cp -a "$WORK/hw/boot/." "$ROOTFS/boot/" 2>/dev/null || true
 
           # Configure default user, sudo, GDM graphical boot, and iBoot PMU boot acknowledgment
@@ -161,7 +163,7 @@ jobs:
             sudo umount -lf "$ROOTFS/$m" || true
           done
 
-      - name: Pack Fedora GNOME disk image and installer payload
+      - name: Pack Fedora GNOME disk image
         run: |
           set -euo pipefail
           IMG="$WORK/out/fedora-gnome-j716s-root.img"
@@ -176,7 +178,6 @@ jobs:
           sudo umount "$MNT"
           zstd -T0 -9 "$IMG" -o "$IMG.zst"
           rm -f "$IMG"
-          cp -a "$WORK/input/engine/." "$WORK/out/" 2>/dev/null || true
           (cd "$WORK/out" && sha256sum ./* > SHA256SUMS)
 
       - name: Upload Fedora GNOME image artifact
