@@ -10,7 +10,7 @@ on:
       new-image-tag:
         description: New GitHub Release tag to publish for Fedora GNOME
         type: string
-        default: j716s-developer-image-fedora-1
+        default: j716s-developer-image-fedora-2
       fedora-version:
         description: Fedora release version (aarch64)
         type: string
@@ -223,7 +223,7 @@ jobs:
           PY
 
           split -b 1900M -d -a 2 "$WORK/$ZIP_NAME" "$WORK/out/${ZIP_NAME}.part"
-          (cd "$WORK/out" && sha256sum ./* > SHA256SUMS)
+          (cd "$WORK/out" && sha256sum *.part* > SHA256SUMS)
 
           gh release create "$NEW_TAG" "$WORK/out/"* \
             --repo "$GITHUB_REPOSITORY" \
