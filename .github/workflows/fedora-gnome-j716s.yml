@@ -195,7 +195,7 @@ jobs:
           cp "$WORK/base/installer_data.json" "$WORK/out/installer_data.json"
           python3 - "$WORK/out/installer_data.json" "$NEW_SIZE" "$NEW_SHA" "$ROOT_SIZE" <<'PY'
           import json, sys
-          p, sz, sha, rsz = sys.argv, int(sys.argv), sys.argv, int(sys.argv)
+          p, sz, sha, rsz = sys.argv[1], int(sys.argv[2]), sys.argv[3], int(sys.argv[4])
           def parse_b(v):
               s = str(v)
               has_b = s.endswith("B")
@@ -224,7 +224,8 @@ jobs:
 
           (
             cd "$WORK/out"
-            split -b 1000M -d -a 2 "$ZIP_NAME" "${ZIP_NAME}.part"
+            # Split at 500M so there are always >= 2 parts (required by installer app workflow)
+            split -b 500M -d -a 2 "$ZIP_NAME" "${ZIP_NAME}.part"
             sha256sum "$ZIP_NAME" *.part* installer_data.json > SHA256SUMS
             rm -f "$ZIP_NAME"
           )
