@@ -1,0 +1,212 @@
+name: J716s Fedora GNOME image (developer)
+
+on:
+  workflow_dispatch:
+    inputs:
+      bundle-url:
+        description: Build-inputs bundle from betizzel/omarchy-m5
+        type: string
+        default: https://github.com
+      bundle-sha256:
+        description: SHA-256 of the bundle
+        type: string
+        default: 61a872af9194b42bf8e66bae37fe69d30e85d090e09ebf4cbaba51a265af2cdb
+      patch-set:
+        description: Installer patch sets in order
+        type: string
+        default: upstream-27.3 j714s j714s-r2 j716s
+      fedora-version:
+        description: Fedora release version (aarch64)
+        type: string
+        default: '43'
+      username:
+        description: Default Fedora GNOME login username
+        type: string
+        default: m5user
+      password:
+        description: Default password for user and root (change after first login)
+        type: string
+        default: fedora
+
+permissions:
+  contents: read
+
+jobs:
+  build-fedora-gnome-image:
+    name: Build J716s Fedora GNOME developer image
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 180
+    env:
+      INPUT_URL: ${{ inputs.bundle-url }}
+      INPUT_SHA256: ${{ inputs.bundle-sha256 }}
+      PATCH_SET: ${{ inputs.patch-set }}
+      FEDORA_VER: ${{ inputs.fedora-version }}
+      DEF_USER: ${{ inputs.username }}
+      DEF_PASS: ${{ inputs.password }}
+      INSTALLER_REPO: https://github.com
+      INSTALLER_BASE: c07e54c2134a8ec1415e7e2b917589ae1d3d7dc9
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+          path: omarchy-m5
+
+      - name: Rebuild patched J716s installer tree
+        run: |
+          set -euo pipefail
+          git clone --quiet "$INSTALLER_REPO" installer
+          cd installer
+          git checkout --quiet -b j716s "$INSTALLER_BASE"
+          git -c user.name=omarchy-m5 -c user.email=omarchy-m5@localhost \
+            am --quiet --committer-date-is-author-date ../omarchy-m5/installer/patches/*.patch
+          for set in $PATCH_SET; do
+            set_dir=../omarchy-m5/installer/patches-$set
+            git -c user.name=omarchy-m5 -c user.email=omarchy-m5@localhost \
+              am --quiet --committer-date-is-author-date "$set_dir"/*.patch
+          done
+
+      - name: Install ARM64 image tools
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install --yes -qq libarchive-tools jq zstd btrfs-progs e2fsprogs dosfstools podman zip
+          sudo modprobe loop vfat btrfs ext4
+
+      - name: Fetch M5 Pro hardware bundle
+        run: |
+          set -euo pipefail
+          WORK=$RUNNER_TEMP/fedora-j716s
+          echo "WORK=$WORK" >> "$GITHUB_ENV"
+          mkdir -p "$WORK/input" "$WORK/hw" "$WORK/out"
+          curl --fail --silent --show-error --location --proto '=https' -- "$INPUT_URL" > "$WORK/inputs.tar.zst"
+          printf '%s  %s\n' "$INPUT_SHA256" "$WORK/inputs.tar.zst" | sha256sum --check -
+          zstd --decompress --stdout "$WORK/inputs.tar.zst" | tar -xf - -C "$WORK/input"
+          # Extract kernel, modules, DTBs, firmware, m1n1, audio UCM, and Mesa from the Arch candidate set
+          for pkg in "$WORK"/input/candidate-set/*.pkg.tar.zst; do
+            base=$(basename "$pkg")
+            case "$base" in
+              linux-*|firmware-*|alsa-ucm-*|speakerguard-*|mesa-*|m1n1-*|asahi-*)
+                echo "Extracting hardware package: $base"
+                zstd -dc "$pkg" | tar -xf - -C "$WORK/hw" --exclude='.BUILDINFO' --exclude='.MTREE' --exclude='.PKGINFO' || true
+                ;;
+            esac
+          done
+
+      - name: Build Fedora GNOME aarch64 rootfs with M5 Pro drivers
+        run: |
+          set -euo pipefail
+          ROOTFS=$WORK/rootfs
+          mkdir -p "$ROOTFS"
+          # Bootstrap Fedora GNOME via official Fedora aarch64 container
+          CID=$(sudo podman create --arch=arm64 "quay.io/fedora/fedora:${FEDORA_VER}")
+          sudo podman export "$CID" | sudo tar -xf - -C "$ROOTFS"
+          sudo podman rm "$CID"
+
+          sudo cp /etc/resolv.conf "$ROOTFS/etc/resolv.conf"
+          for m in dev dev/pts proc sys run; do
+            sudo mkdir -p "$ROOTFS/$m"
+            sudo mount --bind "/$m" "$ROOTFS/$m"
+          done
+
+          sudo chroot "$ROOTFS" dnf -y install \
+            @gnome-desktop \
+            gdm \
+            gnome-terminal \
+            nautilus \
+            firefox \
+            NetworkManager \
+            NetworkManager-wifi \
+            wpa_supplicant \
+            bluez \
+            pipewire \
+            pipewire-alsa \
+            pipewire-pulseaudio \
+            wireplumber \
+            mesa-dri-drivers \
+            mesa-vulkan-drivers \
+            dracut \
+            sudo \
+            passwd \
+            systemd-udev \
+            btrfs-progs \
+            e2fsprogs
+
+          sudo chroot "$ROOTFS" dnf clean all
+
+          # Overlay M5 Pro kernel, modules, DTBs, firmware, UCM audio, and custom Mesa
+          sudo cp -a "$WORK/hw/usr/." "$ROOTFS/usr/" 2>/dev/null || true
+          sudo cp -a "$WORK/hw/etc/." "$ROOTFS/etc/" 2>/dev/null || true
+          sudo cp -a "$WORK/hw/boot/." "$ROOTFS/boot/" 2>/dev/null || true
+
+          # Configure default user, sudo, GDM graphical boot, and iBoot PMU boot acknowledgment
+          sudo chroot "$ROOTFS" useradd -m -G wheel -s /bin/bash "$DEF_USER"
+          echo "$DEF_USER:$DEF_PASS" | sudo chroot "$ROOTFS" chpasswd
+          echo "root:$DEF_PASS" | sudo chroot "$ROOTFS" chpasswd
+          sudo chroot "$ROOTFS" systemctl enable gdm NetworkManager bluetooth
+          sudo chroot "$ROOTFS" systemctl set-default graphical.target
+
+          sudo tee "$ROOTFS/usr/local/sbin/m5-boot-ok" >/dev/null <<'EOF'
+          #!/bin/sh
+          set -eu
+          for cell in /sys/bus/nvmem/devices/*/cells/boot-error-count@*; do
+              [ -e "$cell" ] || exit 0
+              at=${cell##*@}
+              offset=$((0x${at%%,*}))
+              nvmem=${cell%/cells/*}/nvmem
+              printf '\0' | dd of="$nvmem" bs=1 seek="$offset" conv=notrunc status=none
+          done
+          EOF
+          sudo chmod 0755 "$ROOTFS/usr/local/sbin/m5-boot-ok"
+
+          sudo tee "$ROOTFS/etc/systemd/system/m5-boot-ok.service" >/dev/null <<'EOF'
+          [Unit]
+          Description=Acknowledge boot to iBoot (clear PMU boot-error counter)
+          ConditionPathExistsGlob=/sys/bus/nvmem/devices/*/cells/boot-error-count@*
+
+          [Service]
+          Type=oneshot
+          ExecStart=/usr/local/sbin/m5-boot-ok
+
+          [Install]
+          WantedBy=multi-user.target
+          EOF
+          sudo chroot "$ROOTFS" systemctl enable m5-boot-ok.service
+
+          # Rebuild initramfs for the M5 Pro kernel
+          KVER=$(ls "$ROOTFS/usr/lib/modules" | head -n1)
+          if [ -n "$KVER" ]; then
+            sudo chroot "$ROOTFS" depmod -a "$KVER"
+            sudo chroot "$ROOTFS" dracut --force --kver "$KVER" \
+              --add-drivers "nvme nvme_core btrfs ext4 apple_dart macsmc spi_hid_apple" \
+              "/boot/initramfs-${KVER}.img"
+          fi
+
+          for m in run sys proc dev/pts dev; do
+            sudo umount -lf "$ROOTFS/$m" || true
+          done
+
+      - name: Pack Fedora GNOME disk image and installer payload
+        run: |
+          set -euo pipefail
+          IMG="$WORK/out/fedora-gnome-j716s-root.img"
+          truncate -s 10G "$IMG"
+          mkfs.btrfs -f -L fedora-m5 "$IMG"
+          MNT="$WORK/mnt"
+          mkdir -p "$MNT"
+          sudo mount -o loop,compress=zstd "$IMG" "$MNT"
+          sudo btrfs subvolume create "$MNT/@"
+          sudo btrfs subvolume create "$MNT/@home"
+          sudo cp -a "$WORK/rootfs/." "$MNT/@/"
+          sudo umount "$MNT"
+          zstd -T0 -9 "$IMG" -o "$IMG.zst"
+          rm -f "$IMG"
+          cp -a "$WORK/input/engine/." "$WORK/out/" 2>/dev/null || true
+          (cd "$WORK/out" && sha256sum ./* > SHA256SUMS)
+
+      - name: Upload Fedora GNOME image artifact
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: j716s-fedora-gnome-image-${{ github.sha }}
+          path: ${{ runner.temp }}/fedora-j716s/out/
+          compression-level: 0
+          retention-days: 7
