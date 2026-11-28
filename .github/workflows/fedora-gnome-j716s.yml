@@ -11,10 +11,6 @@ on:
         description: SHA-256 of the bundle
         type: string
         default: 61a872af9194b42bf8e66bae37fe69d30e85d090e09ebf4cbaba51a265af2cdb
-      patch-set:
-        description: Installer patch sets in order
-        type: string
-        default: upstream-27.3 j714s j714s-r2 j716s
       fedora-version:
         description: Fedora release version (aarch64)
         type: string
@@ -39,31 +35,14 @@ jobs:
     env:
       INPUT_URL: ${{ inputs.bundle-url }}
       INPUT_SHA256: ${{ inputs.bundle-sha256 }}
-      PATCH_SET: ${{ inputs.patch-set }}
       FEDORA_VER: ${{ inputs.fedora-version }}
       DEF_USER: ${{ inputs.username }}
       DEF_PASS: ${{ inputs.password }}
-      INSTALLER_REPO: https://github.com
-      INSTALLER_BASE: c07e54c2134a8ec1415e7e2b917589ae1d3d7dc9
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           persist-credentials: false
           path: omarchy-m5
-
-      - name: Rebuild patched J716s installer tree
-        run: |
-          set -euo pipefail
-          git clone --quiet "$INSTALLER_REPO" installer
-          cd installer
-          git checkout --quiet -b j716s "$INSTALLER_BASE"
-          git -c user.name=omarchy-m5 -c user.email=omarchy-m5@localhost \
-            am --quiet --committer-date-is-author-date ../omarchy-m5/installer/patches/*.patch
-          for set in $PATCH_SET; do
-            set_dir=../omarchy-m5/installer/patches-$set
-            git -c user.name=omarchy-m5 -c user.email=omarchy-m5@localhost \
-              am --quiet --committer-date-is-author-date "$set_dir"/*.patch
-          done
 
       - name: Install ARM64 image tools
         run: |
@@ -81,7 +60,6 @@ jobs:
           curl --fail --silent --show-error --location --proto '=https' -- "$INPUT_URL" > "$WORK/inputs.tar.zst"
           printf '%s  %s\n' "$INPUT_SHA256" "$WORK/inputs.tar.zst" | sha256sum --check -
           zstd --decompress --stdout "$WORK/inputs.tar.zst" | tar -xf - -C "$WORK/input"
-          # Extract kernel, modules, DTBs, firmware, m1n1, audio UCM, and Mesa from the Arch candidate set
           for pkg in "$WORK"/input/candidate-set/*.pkg.tar.zst; do
             base=$(basename "$pkg")
             case "$base" in
@@ -97,7 +75,6 @@ jobs:
           set -euo pipefail
           ROOTFS=$WORK/rootfs
           mkdir -p "$ROOTFS"
-          # Bootstrap Fedora GNOME via official Fedora aarch64 container
           CID=$(sudo podman create --arch=arm64 "quay.io/fedora/fedora:${FEDORA_VER}")
           sudo podman export "$CID" | sudo tar -xf - -C "$ROOTFS"
           sudo podman rm "$CID"
@@ -172,7 +149,6 @@ jobs:
           EOF
           sudo chroot "$ROOTFS" systemctl enable m5-boot-ok.service
 
-          # Rebuild initramfs for the M5 Pro kernel
           KVER=$(ls "$ROOTFS/usr/lib/modules" | head -n1)
           if [ -n "$KVER" ]; then
             sudo chroot "$ROOTFS" depmod -a "$KVER"
