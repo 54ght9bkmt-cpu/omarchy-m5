@@ -62,19 +62,14 @@ jobs:
           echo "WORK=$WORK" >> "$GITHUB_ENV"
           mkdir -p "$WORK/base" "$WORK/pkg" "$WORK/out"
           gh release download "$BASE_TAG" --repo "$GITHUB_REPOSITORY" --dir "$WORK/base"
-          ls -lh "$WORK/base"
-          # Reassemble split .partN zip archive
           PART_PREFIX=$(ls "$WORK/base/"*.zip.part0* | head -n1 | sed 's/\.part0*$//')
           cat "${PART_PREFIX}".part* > "$WORK/base.zip"
           unzip -q "$WORK/base.zip" -d "$WORK/pkg"
-          ls -lh "$WORK/pkg"
 
       - name: Build Fedora GNOME aarch64 rootfs preserving M5 Pro kernel & Mesa
         run: |
           set -euo pipefail
-          # Inspect existing root image inside $WORK/pkg to extract kernel, modules, DTBs, firmware, and Mesa
-          OLD_IMG=$(find "$WORK/pkg" -maxdepth 2 -type f \( -name '*.img' -o -name 'root*' \) | head -n1)
-          echo "Found base root image: $OLD_IMG"
+          OLD_IMG="$WORK/pkg/root.img"
           mkdir -p "$WORK/oldmnt" "$WORK/hw/usr" "$WORK/hw/boot" "$WORK/hw/etc"
           sudo mount -o loop,ro "$OLD_IMG" "$WORK/oldmnt" || sudo mount -o loop,ro,subvol=@ "$OLD_IMG" "$WORK/oldmnt"
           sudo cp -a "$WORK/oldmnt/usr/lib/modules" "$WORK/hw/usr/" 2>/dev/null || true
@@ -122,7 +117,6 @@ jobs:
 
           sudo chroot "$ROOTFS" dnf clean all
 
-          # Overlay M5 Pro modules, firmware, audio UCM, and boot files
           sudo mkdir -p "$ROOTFS/usr/lib" "$ROOTFS/usr/share"
           sudo cp -a "$WORK/hw/usr/modules" "$ROOTFS/usr/lib/" 2>/dev/null || true
           sudo cp -a "$WORK/hw/usr/firmware" "$ROOTFS/usr/lib/" 2>/dev/null || true
@@ -133,7 +127,6 @@ jobs:
             echo "$OLD_FSTAB" | sudo tee "$ROOTFS/etc/fstab" >/dev/null
           fi
 
-          # Configure default user, sudo, GDM graphical boot, and iBoot PMU boot acknowledgment
           sudo chroot "$ROOTFS" useradd -m -G wheel -s /bin/bash "$DEF_USER"
           echo "$DEF_USER:$DEF_PASS" | sudo chroot "$ROOTFS" chpasswd
           echo "root:$DEF_PASS" | sudo chroot "$ROOTFS" chpasswd
@@ -171,7 +164,6 @@ jobs:
             sudo umount -lf "$ROOTFS/$m" || true
           done
 
-          # Replace old rootfs image with Fedora GNOME image of matching filesystem type
           FS_TYPE=$(blkid -o value -s TYPE "$OLD_IMG" || echo "btrfs")
           FS_LABEL=$(blkid -o value -s LABEL "$OLD_IMG" || echo "omarchy-root")
           rm -f "$OLD_IMG"
@@ -206,15 +198,17 @@ jobs:
               os_entry["name"] = "Fedora 43 GNOME (J716s Developer)"
               os_entry["default_os_name"] = "Fedora GNOME"
               for part in os_entry.get("partitions", []):
-                  if part.get("source", "").endswith(".zip") or "image" in part:
-                      if "size" in part:
-                          part["size"] = max(part["size"], sz)
+                  if "size" in part:
+                      is_str = isinstance(part["size"], str)
+                      val = max(int(part["size"]), sz)
+                      part["size"] = str(val) if is_str else val
                   if "sha256" in part:
                       part["sha256"] = sha
               if "sha256" in os_entry:
                   os_entry["sha256"] = sha
               if "size" in os_entry:
-                  os_entry["size"] = sz
+                  is_str = isinstance(os_entry["size"], str)
+                  os_entry["size"] = str(sz) if is_str else sz
           json.dump(d, open(p, "w"), indent=2)
           PY
 
