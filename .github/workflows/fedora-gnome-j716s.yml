@@ -39,8 +39,14 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install --yes -qq \
             build-essential bc bison flex libssl-dev libelf-dev cpio kmod \
-            clang lld llvm rustc cargo bindgen python3 python3-pip device-tree-compiler \
+            clang lld llvm libclang-dev python3 python3-pip device-tree-compiler \
             libarchive-tools jq zstd btrfs-progs e2fsprogs dosfstools podman zip curl git
+          # Install modern Rust + bindgen >= 0.71.1 required by the M5 Pro kernel
+          curl --proto '=https' --tlsv1.2 -sSf https://rustup.rs | sh -s -- -y --default-toolchain stable
+          export PATH="$HOME/.cargo/bin:$PATH"
+          rustup component add rust-src
+          cargo install --locked bindgen-cli
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
           sudo modprobe loop vfat btrfs ext4
 
       - name: Build M5 Pro J716s kernel, DTBs, and m1n1 from repo
@@ -50,19 +56,15 @@ jobs:
           echo "WORK=$WORK" >> "$GITHUB_ENV"
           mkdir -p "$WORK/hw/boot" "$WORK/hw/usr" "$WORK/out"
 
-          # build-kernel-aurora.sh fetches pinned aurora-silicon/linux commit automatically
           KERNEL_FLAVOR=aurora-installer bash scripts/build-kernel-aurora.sh
 
-          # Generate J716s device tree if helper script exists
           if [ -f scripts/gen-j716s-tree-dt.py ]; then
             python3 scripts/gen-j716s-tree-dt.py || true
           fi
 
-          # Build m1n1 installer loader
           bash scripts/prepare-m1n1-installer.sh
           M1N1=build/m1n1-installer CHAINLOADING=1 bash scripts/build-m1n1.sh
 
-          # Stage compiled kernel, DTBs, modules, and m1n1 binaries
           cp -v build/linux-*-out/arch/arm64/boot/Image* "$WORK/hw/boot/" 2>/dev/null || true
           mkdir -p "$WORK/hw/boot/dtbs"
           cp -v build/linux-*-out/arch/arm64/boot/dts/apple/*.dtb "$WORK/hw/boot/dtbs/" 2>/dev/null || true
@@ -119,11 +121,9 @@ jobs:
 
           sudo chroot "$ROOTFS" dnf clean all
 
-          # Overlay compiled M5 Pro kernel, modules, DTBs, and firmware
           sudo cp -a "$WORK/hw/usr/." "$ROOTFS/usr/" 2>/dev/null || true
           sudo cp -a "$WORK/hw/boot/." "$ROOTFS/boot/" 2>/dev/null || true
 
-          # Configure default user, sudo, GDM graphical boot, and iBoot PMU boot acknowledgment
           sudo chroot "$ROOTFS" useradd -m -G wheel -s /bin/bash "$DEF_USER"
           echo "$DEF_USER:$DEF_PASS" | sudo chroot "$ROOTFS" chpasswd
           echo "root:$DEF_PASS" | sudo chroot "$ROOTFS" chpasswd
