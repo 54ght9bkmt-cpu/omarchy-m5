@@ -10,7 +10,7 @@ on:
       new-image-tag:
         description: New GitHub Release tag to publish for Fedora GNOME
         type: string
-        default: j716s-developer-image-fedora-2
+        default: j716s-developer-image-fedora-3
       fedora-version:
         description: Fedora release version (aarch64)
         type: string
@@ -187,15 +187,15 @@ jobs:
         run: |
           set -euo pipefail
           ZIP_NAME=$(basename "$(ls "$WORK/base/"*.zip.part0* | head -n1 | sed 's/\.part0*$//')")
-          (cd "$WORK/pkg" && zip -1 -r "$WORK/$ZIP_NAME" .)
-          NEW_SIZE=$(stat -c %s "$WORK/$ZIP_NAME")
-          NEW_SHA=$(sha256sum "$WORK/$ZIP_NAME" | awk '{print $1}')
+          (cd "$WORK/pkg" && zip -1 -r "$WORK/out/$ZIP_NAME" .)
+          NEW_SIZE=$(stat -c %s "$WORK/out/$ZIP_NAME")
+          NEW_SHA=$(sha256sum "$WORK/out/$ZIP_NAME" | awk '{print $1}')
           ROOT_SIZE=$(stat -c %s "$WORK/pkg/root.img")
 
           cp "$WORK/base/installer_data.json" "$WORK/out/installer_data.json"
           python3 - "$WORK/out/installer_data.json" "$NEW_SIZE" "$NEW_SHA" "$ROOT_SIZE" <<'PY'
           import json, sys
-          p, sz, sha, rsz = sys.argv[1], int(sys.argv[2]), sys.argv[3], int(sys.argv[4])
+          p, sz, sha, rsz = sys.argv, int(sys.argv), sys.argv, int(sys.argv)
           def parse_b(v):
               s = str(v)
               has_b = s.endswith("B")
@@ -222,8 +222,12 @@ jobs:
           json.dump(d, open(p, "w"), indent=2)
           PY
 
-          split -b 1900M -d -a 2 "$WORK/$ZIP_NAME" "$WORK/out/${ZIP_NAME}.part"
-          (cd "$WORK/out" && sha256sum *.part* > SHA256SUMS)
+          (
+            cd "$WORK/out"
+            split -b 1000M -d -a 2 "$ZIP_NAME" "${ZIP_NAME}.part"
+            sha256sum "$ZIP_NAME" *.part* installer_data.json > SHA256SUMS
+            rm -f "$ZIP_NAME"
+          )
 
           gh release create "$NEW_TAG" "$WORK/out/"* \
             --repo "$GITHUB_REPOSITORY" \
