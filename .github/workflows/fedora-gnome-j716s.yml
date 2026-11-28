@@ -42,9 +42,8 @@ jobs:
           set -euo pipefail
           sudo apt-get update -qq
           sudo apt-get install --yes -qq build-essential bc bison flex libssl-dev libelf-dev cpio kmod clang lld llvm libclang-dev python3 python3-pip device-tree-compiler libarchive-tools jq zstd btrfs-progs e2fsprogs dosfstools podman zip curl git
-          curl --proto '=https' --tlsv1.2 -sSf https://rustup.rs -o /tmp/rustup.sh
-          sh /tmp/rustup.sh -y --default-toolchain stable
           export PATH="$HOME/.cargo/bin:$PATH"
+          rustup default stable
           rustup component add rust-src
           rustup target add aarch64-unknown-none-softfloat
           cargo install --locked bindgen-cli
