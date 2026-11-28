@@ -3,6 +3,14 @@ name: J716s Fedora GNOME image (developer)
 on:
   workflow_dispatch:
     inputs:
+      base-image-tag:
+        description: Existing J716s image release to reuse ESP bootloaders & layout from
+        type: string
+        default: j716s-developer-image-11
+      new-image-tag:
+        description: New GitHub Release tag to publish for Fedora GNOME
+        type: string
+        default: j716s-developer-image-fedora-1
       fedora-version:
         description: Fedora release version (aarch64)
         type: string
@@ -17,75 +25,66 @@ on:
         default: fedora
 
 permissions:
-  contents: read
+  contents: write
 
 defaults:
   run:
     shell: bash
 
 jobs:
-  build-fedora-gnome-image:
-    name: Build J716s Fedora GNOME developer image
+  build-and-publish-fedora-release:
+    name: Build Fedora GNOME & publish J716s release
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 240
+    timeout-minutes: 180
     env:
+      BASE_TAG: ${{ inputs.base-image-tag }}
+      NEW_TAG: ${{ inputs.new-image-tag }}
       FEDORA_VER: ${{ inputs.fedora-version }}
       DEF_USER: ${{ inputs.username }}
       DEF_PASS: ${{ inputs.password }}
+      GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           persist-credentials: false
 
-      - name: Install ARM64 build & image tools
+      - name: Install ARM64 image tools
         run: |
           set -euo pipefail
           sudo apt-get update -qq
-          sudo apt-get install --yes -qq build-essential bc bison flex libssl-dev libelf-dev cpio kmod clang lld llvm libclang-dev python3 python3-pip device-tree-compiler libarchive-tools jq zstd btrfs-progs e2fsprogs dosfstools podman zip curl git
-          export PATH="$HOME/.cargo/bin:$PATH"
-          rustup default stable
-          rustup component add rust-src
-          rustup target add aarch64-unknown-none-softfloat
-          cargo install --locked bindgen-cli
-          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          sudo apt-get install --yes -qq libarchive-tools jq zstd btrfs-progs e2fsprogs dosfstools podman zip unzip curl gh
           sudo modprobe loop vfat btrfs ext4
 
-      - name: Build M5 Pro J716s kernel, DTBs, and m1n1 from repo
+      - name: Download base J716s ESP bootloaders and installer metadata
         run: |
           set -euo pipefail
           WORK=$RUNNER_TEMP/fedora-j716s
           echo "WORK=$WORK" >> "$GITHUB_ENV"
-          mkdir -p "$WORK/hw/boot" "$WORK/hw/usr" "$WORK/out"
+          mkdir -p "$WORK/base" "$WORK/pkg" "$WORK/out"
+          gh release download "$BASE_TAG" --repo "$GITHUB_REPOSITORY" --dir "$WORK/base"
+          ls -lh "$WORK/base"
+          # Reassemble split .partN zip archive
+          PART_PREFIX=$(ls "$WORK/base/"*.zip.part0* | head -n1 | sed 's/\.part0*$//')
+          cat "${PART_PREFIX}".part* > "$WORK/base.zip"
+          unzip -q "$WORK/base.zip" -d "$WORK/pkg"
+          ls -lh "$WORK/pkg"
 
-          KERNEL_FLAVOR=aurora-installer bash scripts/build-kernel-aurora.sh
-
-          if [ -f scripts/gen-j716s-tree-dt.py ]; then
-            python3 scripts/gen-j716s-tree-dt.py || true
-          fi
-
-          bash scripts/prepare-m1n1-installer.sh
-          M1N1=build/m1n1-installer CHAINLOADING=1 bash scripts/build-m1n1.sh
-
-          cp -v build/linux-*-out/arch/arm64/boot/Image* "$WORK/hw/boot/" 2>/dev/null || true
-          mkdir -p "$WORK/hw/boot/dtbs"
-          cp -v build/linux-*-out/arch/arm64/boot/dts/apple/*.dtb "$WORK/hw/boot/dtbs/" 2>/dev/null || true
-          cp -v build/*.dtb "$WORK/hw/boot/dtbs/" 2>/dev/null || true
-          cp -v build/m1n1-installer/build/m1n1.bin "$WORK/out/m1n1.bin" 2>/dev/null || true
-
-          KDIR=$(ls -d build/linux-*-out | head -n1)
-          if [ -n "$KDIR" ]; then
-            make -C "$KDIR" ARCH=arm64 LLVM=1 -j"$(nproc)" modules
-            make -C "$KDIR" ARCH=arm64 LLVM=1 INSTALL_MOD_PATH="$WORK/hw/usr" modules_install
-          fi
-
-          if [ -d firmware ]; then
-            mkdir -p "$WORK/hw/usr/lib/firmware"
-            cp -a firmware/. "$WORK/hw/usr/lib/firmware/"
-          fi
-
-      - name: Build Fedora GNOME aarch64 rootfs with M5 Pro drivers
+      - name: Build Fedora GNOME aarch64 rootfs preserving M5 Pro kernel & Mesa
         run: |
           set -euo pipefail
+          # Inspect existing root image inside $WORK/pkg to extract kernel, modules, DTBs, firmware, and Mesa
+          OLD_IMG=$(find "$WORK/pkg" -maxdepth 2 -type f \( -name '*.img' -o -name 'root*' \) | head -n1)
+          echo "Found base root image: $OLD_IMG"
+          mkdir -p "$WORK/oldmnt" "$WORK/hw/usr" "$WORK/hw/boot" "$WORK/hw/etc"
+          sudo mount -o loop,ro "$OLD_IMG" "$WORK/oldmnt" || sudo mount -o loop,ro,subvol=@ "$OLD_IMG" "$WORK/oldmnt"
+          sudo cp -a "$WORK/oldmnt/usr/lib/modules" "$WORK/hw/usr/" 2>/dev/null || true
+          sudo cp -a "$WORK/oldmnt/usr/lib/firmware" "$WORK/hw/usr/" 2>/dev/null || true
+          sudo cp -a "$WORK/oldmnt/boot/." "$WORK/hw/boot/" 2>/dev/null || true
+          sudo cp -a "$WORK/oldmnt/etc/alsa" "$WORK/hw/etc/" 2>/dev/null || true
+          sudo cp -a "$WORK/oldmnt/usr/share/alsa" "$WORK/hw/usr/" 2>/dev/null || true
+          OLD_FSTAB=$(sudo cat "$WORK/oldmnt/etc/fstab" 2>/dev/null || true)
+          sudo umount "$WORK/oldmnt"
+
           ROOTFS=$WORK/rootfs
           mkdir -p "$ROOTFS"
           CID=$(sudo podman create --arch=arm64 "quay.io/fedora/fedora:${FEDORA_VER}")
@@ -123,9 +122,18 @@ jobs:
 
           sudo chroot "$ROOTFS" dnf clean all
 
-          sudo cp -a "$WORK/hw/usr/." "$ROOTFS/usr/" 2>/dev/null || true
+          # Overlay M5 Pro modules, firmware, audio UCM, and boot files
+          sudo mkdir -p "$ROOTFS/usr/lib" "$ROOTFS/usr/share"
+          sudo cp -a "$WORK/hw/usr/modules" "$ROOTFS/usr/lib/" 2>/dev/null || true
+          sudo cp -a "$WORK/hw/usr/firmware" "$ROOTFS/usr/lib/" 2>/dev/null || true
+          sudo cp -a "$WORK/hw/usr/alsa" "$ROOTFS/usr/share/" 2>/dev/null || true
+          sudo cp -a "$WORK/hw/etc/alsa" "$ROOTFS/etc/" 2>/dev/null || true
           sudo cp -a "$WORK/hw/boot/." "$ROOTFS/boot/" 2>/dev/null || true
+          if [ -n "$OLD_FSTAB" ]; then
+            echo "$OLD_FSTAB" | sudo tee "$ROOTFS/etc/fstab" >/dev/null
+          fi
 
+          # Configure default user, sudo, GDM graphical boot, and iBoot PMU boot acknowledgment
           sudo chroot "$ROOTFS" useradd -m -G wheel -s /bin/bash "$DEF_USER"
           echo "$DEF_USER:$DEF_PASS" | sudo chroot "$ROOTFS" chpasswd
           echo "root:$DEF_PASS" | sudo chroot "$ROOTFS" chpasswd
@@ -159,39 +167,62 @@ jobs:
           EOF
           sudo chroot "$ROOTFS" systemctl enable m5-boot-ok.service
 
-          KVER=$(ls "$ROOTFS/usr/lib/modules" | head -n1 || true)
-          if [ -n "$KVER" ]; then
-            sudo chroot "$ROOTFS" depmod -a "$KVER"
-            sudo chroot "$ROOTFS" dracut --force --kver "$KVER" \
-              --add-drivers "nvme nvme_core btrfs ext4 apple_dart macsmc spi_hid_apple" \
-              "/boot/initramfs-${KVER}.img"
-          fi
-
           for m in run sys proc dev/pts dev; do
             sudo umount -lf "$ROOTFS/$m" || true
           done
 
-      - name: Pack Fedora GNOME disk image
+          # Replace old rootfs image with Fedora GNOME image of matching filesystem type
+          FS_TYPE=$(blkid -o value -s TYPE "$OLD_IMG" || echo "btrfs")
+          FS_LABEL=$(blkid -o value -s LABEL "$OLD_IMG" || echo "omarchy-root")
+          rm -f "$OLD_IMG"
+          truncate -s 10G "$OLD_IMG"
+          if [ "$FS_TYPE" = "ext4" ]; then
+            mkfs.ext4 -F -L "$FS_LABEL" "$OLD_IMG"
+            sudo mount -o loop "$OLD_IMG" "$WORK/oldmnt"
+            sudo cp -a "$ROOTFS/." "$WORK/oldmnt/"
+            sudo umount "$WORK/oldmnt"
+          else
+            mkfs.btrfs -f -L "$FS_LABEL" "$OLD_IMG"
+            sudo mount -o loop,compress=zstd "$OLD_IMG" "$WORK/oldmnt"
+            sudo btrfs subvolume create "$WORK/oldmnt/@"
+            sudo cp -a "$ROOTFS/." "$WORK/oldmnt/@/"
+            sudo umount "$WORK/oldmnt"
+          fi
+
+      - name: Repack zip, update installer_data.json, and publish GitHub Release
         run: |
           set -euo pipefail
-          IMG="$WORK/out/fedora-gnome-j716s-root.img"
-          truncate -s 10G "$IMG"
-          mkfs.btrfs -f -L fedora-m5 "$IMG"
-          MNT="$WORK/mnt"
-          mkdir -p "$MNT"
-          sudo mount -o loop,compress=zstd "$IMG" "$MNT"
-          sudo btrfs subvolume create "$MNT/@"
-          sudo btrfs subvolume create "$MNT/@home"
-          sudo cp -a "$WORK/rootfs/." "$MNT/@/"
-          sudo umount "$MNT"
-          zstd -T0 -9 "$IMG" -o "$IMG.zst"
-          rm -f "$IMG"
+          ZIP_NAME=$(basename "$(ls "$WORK/base/"*.zip.part0* | head -n1 | sed 's/\.part0*$//')")
+          (cd "$WORK/pkg" && zip -0 -r "$WORK/$ZIP_NAME" .)
+          NEW_SIZE=$(stat -c %s "$WORK/$ZIP_NAME")
+          NEW_SHA=$(sha256sum "$WORK/$ZIP_NAME" | awk '{print $1}')
+
+          cp "$WORK/base/installer_data.json" "$WORK/out/installer_data.json"
+          python3 - "$WORK/out/installer_data.json" "$NEW_SIZE" "$NEW_SHA" <<'PY'
+          import json, sys
+          p, sz, sha = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+          d = json.load(open(p))
+          for os_entry in d.get("os_list", []):
+              os_entry["name"] = "Fedora 43 GNOME (J716s Developer)"
+              os_entry["default_os_name"] = "Fedora GNOME"
+              for part in os_entry.get("partitions", []):
+                  if part.get("source", "").endswith(".zip") or "image" in part:
+                      if "size" in part:
+                          part["size"] = max(part["size"], sz)
+                  if "sha256" in part:
+                      part["sha256"] = sha
+              if "sha256" in os_entry:
+                  os_entry["sha256"] = sha
+              if "size" in os_entry:
+                  os_entry["size"] = sz
+          json.dump(d, open(p, "w"), indent=2)
+          PY
+
+          split -b 1900M -d -a 2 "$WORK/$ZIP_NAME" "$WORK/out/${ZIP_NAME}.part"
           (cd "$WORK/out" && sha256sum ./* > SHA256SUMS)
 
-      - name: Upload Fedora GNOME image artifact
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: j716s-fedora-gnome-image-${{ github.sha }}
-          path: ${{ runner.temp }}/fedora-j716s/out/
-          compression-level: 0
-          retention-days: 7
+          gh release create "$NEW_TAG" "$WORK/out/"* \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "Fedora 43 GNOME J716s Developer Image" \
+            --notes "Fedora 43 GNOME rootfs repacked onto $BASE_TAG with J716s M5 Pro kernel, DTBs, and Stage 1/2 bootloaders." \
+            --prerelease
